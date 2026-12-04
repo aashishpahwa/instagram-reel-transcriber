@@ -9,3 +9,4 @@ psycopg2-binary>=2.9
 python-dotenv>=1.0
 PyJWT[crypto]>=2.9
 gunicorn>=23.0
+cryptography>=42

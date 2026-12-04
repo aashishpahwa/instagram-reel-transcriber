@@ -55,11 +55,29 @@ def ensure_app_user(user_id, email):
         _ensured_users.add(user_id)
 
 
+# Local development only: with DEV_USER_ID set, requests from the loopback
+# address that carry no Authorization header run as that app_users id, so the
+# UI can be exercised without a Neon Auth session. Never set this on a server.
+DEV_USER_ID = os.environ.get("DEV_USER_ID", "").strip()
+if DEV_USER_ID:
+    print(f"[auth] DEV_USER_ID is set: unauthenticated loopback requests run as {DEV_USER_ID}. "
+          "Local development only.", flush=True)
+
+
+def _dev_bypass():
+    return bool(DEV_USER_ID) and request.remote_addr in ("127.0.0.1", "::1")
+
+
 def require_login(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
         auth_header = request.headers.get("Authorization", "")
         if not auth_header.startswith("Bearer "):
+            if _dev_bypass():
+                g.user_id = DEV_USER_ID
+                g.user_email = os.environ.get("DEV_USER_EMAIL") or "dev@localhost"
+                ensure_app_user(g.user_id, g.user_email)
+                return fn(*args, **kwargs)
             return jsonify({"error": "unauthorized"}), 401
         payload = verify_token(auth_header[7:])
         if not payload:

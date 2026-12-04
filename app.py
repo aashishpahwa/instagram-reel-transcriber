@@ -1,5 +1,6 @@
 import base64
 import collections
+import contextvars
 import csv
 import difflib
 import glob
@@ -26,10 +27,11 @@ import psycopg2.extras
 import psycopg2.pool
 import requests
 from dotenv import load_dotenv
-from flask import Flask, Response, g, jsonify, request, send_from_directory
+from flask import Flask, Response, g, has_request_context, jsonify, request, send_from_directory
 
 load_dotenv()
 
+import instagram_auth  # noqa: E402 - after load_dotenv() (reads CREDENTIALS_KEY)
 from auth import NEON_AUTH_BASE_URL, require_login  # noqa: E402 - after load_dotenv()
 
 BASE_DIR = Path(__file__).parent
@@ -174,6 +176,152 @@ def cookie_source():
     if YTDLP_COOKIES_FROM_BROWSER:
         return "browser"
     return None
+
+
+# ---------- Per-user Instagram sessions ----------
+# A creator who signed in through the product (POST /api/me/login) has their own
+# web session in instagram_accounts. Everything that touches Instagram on their
+# behalf - yt-dlp downloads, view counts, their account listing - uses it in
+# preference to the instance-wide cookies above. "Whose behalf" is resolved from
+# the request (g.user_id) or, inside a worker thread, from the context variable
+# the worker sets from the job's user_id.
+SESSIONS_DIR = DATA_DIR / "sessions"
+USER_SESSION_TTL = 120          # seconds a decrypted session is cached in memory
+USER_SESSION_RECHECK = 6 * 3600  # how often a session is probed against Instagram
+_ig_user_ctx = contextvars.ContextVar("ig_user", default=None)
+_user_sessions = {}             # user_id -> (at, cookies or None)
+_user_sessions_lock = threading.Lock()
+
+
+def current_ig_user():
+    if has_request_context():
+        uid = getattr(g, "user_id", None)
+        if uid:
+            return uid
+    return _ig_user_ctx.get()
+
+
+def get_instagram_account(user_id):
+    """The instagram_accounts row for a user, or None."""
+    if not user_id:
+        return None
+    with db_cursor() as cur:
+        cur.execute("SELECT * FROM instagram_accounts WHERE user_id = %s", (user_id,))
+        row = cur.fetchone()
+    return dict(row) if row else None
+
+
+def save_instagram_account(user_id, **fields):
+    cols = list(fields)
+    values = dict(fields)
+    values["user_id"] = user_id
+    with db_cursor() as cur:
+        cur.execute(
+            f"""
+            INSERT INTO instagram_accounts (user_id, {', '.join(cols)})
+            VALUES (%(user_id)s, {', '.join(f'%({c})s' for c in cols)})
+            ON CONFLICT (user_id) DO UPDATE SET {', '.join(f'{c} = EXCLUDED.{c}' for c in cols)}, updated_at = now()
+            """, values)
+    forget_user_session(user_id)
+
+
+def forget_user_session(user_id):
+    with _user_sessions_lock:
+        _user_sessions.pop(user_id, None)
+    try:
+        (SESSIONS_DIR / f"{user_id}.txt").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def user_instagram_cookies(user_id):
+    """The user's own live session cookies as a dict, or None when they have
+    none (never signed in, or the session is not in a usable state)."""
+    if not user_id:
+        return None
+    now = time.time()
+    with _user_sessions_lock:
+        hit = _user_sessions.get(user_id)
+        if hit and now - hit[0] < USER_SESSION_TTL:
+            return hit[1]
+    cookies = None
+    try:
+        row = get_instagram_account(user_id)
+        if row and row.get("status") == "ok" and row.get("cookies_enc"):
+            cookies = instagram_auth.decrypt(row["cookies_enc"], as_json=True) or None
+    except Exception as exc:
+        print(f"[instagram session] lookup failed for {user_id}: {exc}", file=sys.stderr)
+    with _user_sessions_lock:
+        _user_sessions[user_id] = (now, cookies)
+    return cookies
+
+
+def user_cookiefile(user_id, cookies):
+    """A Netscape cookies.txt for yt-dlp, rewritten when the session changes."""
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    path = SESSIONS_DIR / f"{user_id}.txt"
+    text = instagram_auth.to_netscape(cookies)
+    stamp = hashlib.sha1(json.dumps(cookies, sort_keys=True).encode()).hexdigest()[:12]
+    marker = f"# session {stamp}\n"
+    try:
+        if path.exists() and path.read_text(encoding="utf-8").startswith(marker):
+            return str(path)
+    except OSError:
+        pass
+    path.write_text(marker + text, encoding="utf-8")
+    return str(path)
+
+
+def ensure_user_session(user_id, force=False):
+    """Probe a stored session every USER_SESSION_RECHECK and renew it from the
+    stored password when it died. Returns the (possibly updated) row or None."""
+    row = get_instagram_account(user_id)
+    if not row:
+        return None
+    if row.get("status") not in ("ok", "expired"):
+        return row
+    checked = row.get("checked_at")
+    if not force and row.get("status") == "ok" and checked and (datetime.now(timezone.utc) - checked).total_seconds() < USER_SESSION_RECHECK:
+        return row
+    cookies = instagram_auth.decrypt(row.get("cookies_enc"), as_json=True) if row.get("cookies_enc") else None
+    alive = instagram_auth.session_ok(cookies) if cookies else False
+    if alive:
+        save_instagram_account(user_id, checked_at=datetime.now(timezone.utc), status="ok", error=None)
+        return get_instagram_account(user_id)
+    if alive is None:   # couldn't ask - leave it alone
+        return row
+    password = instagram_auth.decrypt(row.get("password_enc"))
+    if not password:
+        save_instagram_account(user_id, status="expired", error="Instagram session expired. Sign in again.",
+                               checked_at=datetime.now(timezone.utc))
+        return get_instagram_account(user_id)
+    try:
+        result = instagram_auth.login(row["username"], password)
+        save_instagram_account(user_id, status="ok", cookies_enc=instagram_auth.encrypt(result["cookies"]),
+                               ds_user_id=result.get("ds_user_id"), error=None, pending_enc=None,
+                               logged_in_at=datetime.now(timezone.utc), checked_at=datetime.now(timezone.utc))
+    except instagram_auth.TwoFactorRequired as exc:
+        save_instagram_account(user_id, status="two_factor", pending_enc=instagram_auth.encrypt(exc.pending),
+                               error="Instagram asked for a 2FA code to renew the session.", checked_at=datetime.now(timezone.utc))
+    except instagram_auth.CheckpointRequired as exc:
+        save_instagram_account(user_id, status="checkpoint", error=str(exc), checked_at=datetime.now(timezone.utc))
+    except instagram_auth.LoginError as exc:
+        save_instagram_account(user_id, status="expired", error=str(exc), checked_at=datetime.now(timezone.utc))
+    return get_instagram_account(user_id)
+
+
+def instagram_session_summary(row):
+    """What the UI needs to know about a user's Instagram sign-in."""
+    if not row:
+        return {"signed_in": False, "status": None}
+    out = {"signed_in": row.get("status") == "ok", "status": row.get("status"), "username": row.get("username"),
+           "error": row.get("error"), "logged_in_at": row["logged_in_at"].isoformat() if row.get("logged_in_at") else None,
+           "has_password": bool(row.get("password_enc"))}
+    if row.get("status") == "two_factor" and row.get("pending_enc"):
+        pending = instagram_auth.decrypt(row["pending_enc"], as_json=True) or {}
+        out.update({"methods": pending.get("methods") or ["app"], "phone": pending.get("obfuscated_phone"),
+                    "sms_sent": bool(pending.get("sms_sent"))})
+    return out
 
 # Which Instagram account this app is allowed to act as, as the numeric id in the
 # `ds_user_id` cookie. Reading cookies live from a browser means the app follows
@@ -630,7 +778,56 @@ def transcribe_audio(video_path, user_id):
 psycopg2.extras.register_default_jsonb(globally=True)
 psycopg2.extras.register_default_json(globally=True)
 
-db_pool = psycopg2.pool.ThreadedConnectionPool(minconn=1, maxconn=15, dsn=DATABASE_URL)
+class _ConnPool:
+    """A connection pool that keeps idle connections.
+
+    psycopg2's ThreadedConnectionPool closes any returned connection past
+    `minconn` and opens new ones while holding its lock, so N concurrent
+    queries cost N *serial* ~1.7 s connects to Neon - every time (measured:
+    /api/bootstrap went from 2 s sequential to 8 s when its seven queries ran
+    in parallel). This one opens connections outside the lock and keeps up to
+    `maxconn` of them idle, so concurrency is paid for once per process.
+    Same getconn()/putconn(conn, close=) surface as the psycopg2 pool."""
+
+    def __init__(self, dsn, maxconn=15):
+        self._dsn, self._max = dsn, maxconn
+        self._idle = []
+        self._lock = threading.Lock()
+
+    def getconn(self):
+        with self._lock:
+            if self._idle:
+                return self._idle.pop()
+        return psycopg2.connect(self._dsn)
+
+    def putconn(self, conn, close=False):
+        if close or conn.closed:
+            try:
+                conn.close()
+            except psycopg2.Error:
+                pass
+            return
+        with self._lock:
+            if len(self._idle) < self._max:
+                self._idle.append(conn)
+                return
+        conn.close()
+
+    def prewarm(self, n):
+        """Open n connections in the background so the first concurrent request
+        (the shell's bootstrap) doesn't pay for them."""
+        def _open():
+            for _ in range(n):
+                try:
+                    self.putconn(psycopg2.connect(self._dsn))
+                except psycopg2.Error as exc:
+                    print(f"[db] prewarm failed: {exc}", file=sys.stderr)
+                    return
+        threading.Thread(target=_open, daemon=True).start()
+
+
+db_pool = _ConnPool(DATABASE_URL, maxconn=15)
+db_pool.prewarm(5)
 
 REEL_COLUMNS = ["id", "url", "status", "transcript", "segments", "video_file", "thumb_file",
                 "frames", "visual", "created_at", "meta", "analysis", "error", "user_id",
@@ -1244,7 +1441,9 @@ def _cookies_from_browser_spec(spec):
 def ydl_opts(**overrides):
     """Base yt-dlp options with Instagram cookies wired in when available."""
     opts = {"format": "mp4/best", "quiet": True, "no_warnings": True}
-    cookiefile = active_cookiefile()
+    uid = current_ig_user()
+    own = user_instagram_cookies(uid) if uid else None
+    cookiefile = user_cookiefile(uid, own) if own else active_cookiefile()
     if cookiefile:
         opts["cookiefile"] = cookiefile
     elif YTDLP_COOKIES_FROM_BROWSER:
@@ -1288,8 +1487,14 @@ def shortcode_to_media_id(shortcode):
 
 def _instagram_cookies():
     """The same cookies ydl_opts() hands yt-dlp, as a plain name->value dict.
-    Cached: pulling them out of a browser profile reads a locked SQLite DB and
-    is far too slow to repeat per reel."""
+    A user who signed in through the product gets their own session; everyone
+    else shares the instance-wide one. Cached: pulling the shared one out of a
+    browser profile reads a locked SQLite DB and is far too slow to repeat per reel."""
+    uid = current_ig_user()
+    if uid:
+        own = user_instagram_cookies(uid)
+        if own:
+            return own
     now = time.time()
     with _stats_lock:
         if _stats_cookies["value"] is not None and now - _stats_cookies["at"] < STATS_COOKIE_TTL:
@@ -1327,6 +1532,9 @@ def instagram_account_ok():
     later'."""
     if not INSTAGRAM_ACCOUNT_ID:
         return True, ""
+    uid = current_ig_user()
+    if uid and user_instagram_cookies(uid):
+        return True, ""   # the pin guards the shared session; a user's own sign-in is theirs by definition
     active = active_instagram_account()
     if not active:
         return False, ("No Instagram session found, but INSTAGRAM_ACCOUNT_ID is pinned to "
@@ -1896,6 +2104,7 @@ def downloader_worker():
         try:
             with jobs_lock:
                 user_id = jobs[rid].get("user_id") if rid in jobs else None
+            _ig_user_ctx.set(user_id)   # this reel's Instagram calls run as its owner
             with store_cache_lock:
                 cached = store_cache.get(rid)
             # rid is project-prefixed, so a cache hit is already the same project's
@@ -2096,6 +2305,7 @@ def link_worker():
         try:
             with jobs_lock:
                 job = jobs.get(rid)
+            _ig_user_ctx.set((job or {}).get("user_id"))
             if job and job.get("url"):
                 meta = dict(job.get("meta") or {})
                 changed = False
@@ -2141,9 +2351,37 @@ for _ in range(3):
     threading.Thread(target=link_worker, daemon=True).start()
 
 
+# ---------- Frontends ----------
+# The product UI is the Vite/React app in web/, built to web/dist and served
+# under /app/ (its asset base). "/" goes there when a build exists; the original
+# single-file UI stays reachable at /legacy for anything the new one doesn't do yet.
+WEB_DIST = BASE_DIR / "web" / "dist"
+
+
+def _spa_built():
+    return (WEB_DIST / "index.html").exists()
+
+
 @app.route("/")
 def index():
+    if _spa_built():
+        return send_from_directory(WEB_DIST, "index.html")
     return send_from_directory(BASE_DIR / "templates", "index.html")
+
+
+@app.route("/legacy")
+def legacy_index():
+    return send_from_directory(BASE_DIR / "templates", "index.html")
+
+
+@app.route("/app/")
+@app.route("/app/<path:path>")
+def serve_spa(path=""):
+    if not _spa_built():
+        return ("The web app isn't built. Run `cd web && npm install && npm run build`, or use /legacy.", 503)
+    if path and (WEB_DIST / path).is_file():
+        return send_from_directory(WEB_DIST, path)
+    return send_from_directory(WEB_DIST, "index.html")
 
 
 @app.route("/media/<path:filename>")
@@ -4710,6 +4948,24 @@ def organize_idea(idea_id):
 from agent import prompts as agent_prompts, runtime as agent_runtime, tools as agent_tools  # noqa: E402
 
 
+# Platform-paid inference: accounts that haven't brought their own key get a
+# daily message allowance on the agent. 0 disables the cap.
+AGENT_DAILY_TURNS = int(os.environ.get("AGENT_DAILY_TURNS", "300") or 0)
+
+
+def settings_has_own_key(user_id):
+    return bool((load_settings(user_id) or {}).get("api_key"))
+
+
+def agent_turns_today(user_id):
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT count(*) AS n FROM agent_messages m JOIN agent_threads t ON t.id = m.thread_id "
+            "WHERE t.user_id = %s AND m.role = 'user' AND m.created_at >= date_trunc('day', now() AT TIME ZONE 'UTC')",
+            (user_id,))
+        return int(cur.fetchone()["n"] or 0)
+
+
 @app.route("/api/agent/threads", methods=["GET"])
 @require_login
 @require_project
@@ -4769,12 +5025,17 @@ def agent_thread_message(thread_id):
     text = (body.get("text") or "").strip()
     if not text:
         return jsonify({"error": "Say something."}), 400
+    if AGENT_DAILY_TURNS and not settings_has_own_key(g.user_id):
+        used = agent_turns_today(g.user_id)
+        if used >= AGENT_DAILY_TURNS:
+            return jsonify({"error": f"You've used today's {AGENT_DAILY_TURNS} messages. It resets at midnight UTC."}), 429
     # What the user has on screen (e.g. the open reel) - resolved in the system
     # prompt so "this reel" works without pasting an id.
     context = body.get("context") if isinstance(body.get("context"), dict) else None
     user_id, project_id, project = g.user_id, g.project_id, g.project
 
     def stream():
+        _ig_user_ctx.set(user_id)   # the generator runs outside the request context
         try:
             for event in agent_runtime.run_turn(user_id, project_id, thread_id, text, settings, project, context=context):
                 yield "data: " + json.dumps(event, ensure_ascii=False, default=str) + "\n\n"
@@ -5505,12 +5766,30 @@ def fetch_account_reels(ig_user_id, username, limit=MY_LISTING_MAX):
             data["max_id"] = max_id
         try:
             resp = requests.post("https://www.instagram.com/api/v1/clips/user/", data=data,
-                                 headers=headers, cookies=cookies, timeout=30)
+                                 headers=headers, cookies=cookies, timeout=30, allow_redirects=False)
         except Exception as exc:
             raise MyAccountError(f"Instagram didn't answer: {exc}")
+        # Whose session is this? A creator's own sign-in gets advice they can act
+        # on; the shared instance session gets the "paste cookies" advice.
+        own_session = bool(current_ig_user() and user_instagram_cookies(current_ig_user()))
+        refresh_hint = ("Instagram is throttling this session or wants you to confirm the login. Open the "
+                        "Instagram app, approve any 'was this you?' prompt, wait 15-30 minutes, then retry."
+                        if own_session else
+                        "The configured cookies have most likely expired. Paste fresh ones in Settings -> Instagram session.")
+        if resp.status_code in (301, 302, 303, 307, 308):
+            if entries:
+                break
+            target = resp.headers.get("Location", "")
+            if "challenge" in target or "checkpoint" in target:
+                raise MyAccountError("Instagram wants this login confirmed. Open the Instagram app, approve the "
+                                     "'was this you?' prompt, then retry.")
+            raise MyAccountError(f"Instagram redirected the listing call instead of answering. {refresh_hint}")
+        if resp.status_code == 429:
+            if entries:
+                break
+            raise MyAccountError("Instagram is rate limiting this session (HTTP 429). Wait 15-30 minutes and retry.")
         if resp.status_code in (401, 403):
-            raise MyAccountError("Instagram rejected the session - the configured cookies have most likely expired. "
-                                 "Paste fresh ones in Settings -> Instagram session.")
+            raise MyAccountError(f"Instagram rejected the session. {refresh_hint}")
         if resp.status_code != 200:
             if entries:
                 break   # keep what we have; a late page failing shouldn't lose the listing
@@ -5520,8 +5799,7 @@ def fetch_account_reels(ig_user_id, username, limit=MY_LISTING_MAX):
         except ValueError:
             if entries:
                 break
-            raise MyAccountError("Instagram answered with a login page - the session cookies need refreshing. "
-                                 "Paste fresh ones in Settings -> Instagram session.")
+            raise MyAccountError(f"Instagram answered with a page instead of data. {refresh_hint}")
         items = payload.get("items") or []
         for wrapper in items:
             media = wrapper.get("media") if isinstance(wrapper, dict) else None
@@ -5718,49 +5996,265 @@ def _import_count(body):
         return MY_IMPORT_DEFAULT
 
 
-@app.route("/api/me/connect", methods=["POST"])
-@require_login
-def my_connect():
+def _connect_account(user_id, raw, import_count):
     """Name the account, list its reels, import the newest N. Also the re-sync
-    route: calling it again for the same handle refreshes the listing and only
-    queues reels that aren't already in the project."""
-    body = request.get_json(force=True, silent=True) or {}
-    raw = (body.get("username") or "").strip()
+    path: calling it again for the same handle refreshes the listing and only
+    queues reels that aren't already in the project. Returns (payload, status)."""
+    raw = (raw or "").strip()
     match = re.search(r"instagram\.com/([A-Za-z0-9_.]+)", raw)
     username = clean_own_username(match.group(1) if match else raw)
     if not username or not re.fullmatch(r"[a-z0-9_.]{1,30}", username):
-        return jsonify({"error": "Enter your Instagram handle, e.g. @yourname."}), 400
+        return {"error": "Enter your Instagram handle, e.g. @yourname."}, 400
 
     creator = ensure_creator(username)
     if not creator or not creator.get("ig_user_id"):
         fresh = fetch_creator_profile(username)
         if not fresh or not fresh.get("ig_user_id"):
-            return jsonify({"error": f"Couldn't read @{username} on Instagram. Check the handle, and that the "
-                                     "server's Instagram session is still logged in."}), 502
+            return {"error": f"Couldn't read @{username} on Instagram. Check the handle, and that the "
+                             "Instagram session is still logged in."}, 502
         creator = fresh
     try:
         listing = fetch_account_reels(creator["ig_user_id"], username)
     except MyAccountError as exc:
-        return jsonify({"error": str(exc)}), 502
+        return {"error": str(exc)}, 502
     if not listing:
-        return jsonify({"error": f"@{username} has no reels this session can see. Is the account private?"}), 404
+        return {"error": f"@{username} has no reels this session can see. Is the account private?"}, 404
 
-    existing = get_creator_profile_row(g.user_id)
+    existing = get_creator_profile_row(user_id)
     same = bool(existing and existing.get("username") == username)
-    project = _my_project(g.user_id, username, existing.get("project_id") if same else None)
+    project = _my_project(user_id, username, existing.get("project_id") if same else None)
     if not project:
-        return jsonify({"error": "Couldn't create the project for your reels."}), 500
+        return {"error": "Couldn't create the project for your reels."}, 500
     fields = {"username": username, "ig_user_id": str(creator["ig_user_id"]), "project_id": project["id"],
               "listing": listing, "listed_at": datetime.now(timezone.utc)}
     if not same:   # a different account: the old study and style no longer describe "me"
         fields.update({"report": None, "style": None, "studied_at": None})
-    _save_creator_profile(g.user_id, **fields)
+    _save_creator_profile(user_id, **fields)
 
     queued = 0
-    for entry in listing[:_import_count(body)]:
-        _, was_queued = _queue_reel(entry["url"], g.user_id, project["id"])
+    for entry in listing[:import_count]:
+        _, was_queued = _queue_reel(entry["url"], user_id, project["id"])
         queued += 1 if was_queued else 0
-    return jsonify({**_my_payload(g.user_id), "queued": queued})
+    return {**_my_payload(user_id), "queued": queued}, 200
+
+
+@app.route("/api/me/connect", methods=["POST"])
+@require_login
+def my_connect():
+    body = request.get_json(force=True, silent=True) or {}
+    payload, status = _connect_account(g.user_id, body.get("username"), _import_count(body))
+    return jsonify(payload), status
+
+
+# ---------- Instagram sign-in (the product's onboarding) ----------
+# The creator signs in with their own Instagram username and password. On
+# success the web session is stored for them (instagram_auth.py; encrypted) and
+# their account is connected and imported in the same call, so one form takes
+# a new user from nothing to "your reels are being analysed".
+
+def _finish_instagram_login(user_id, result, password, import_count):
+    forget_user_session(user_id)
+    save_instagram_account(user_id, username=result["username"], ds_user_id=result.get("ds_user_id"),
+                           password_enc=instagram_auth.encrypt(password) if password else None,
+                           cookies_enc=instagram_auth.encrypt(result["cookies"]), status="ok", pending_enc=None,
+                           error=None, logged_in_at=datetime.now(timezone.utc), checked_at=datetime.now(timezone.utc))
+    payload, status = _connect_account(user_id, result["username"], import_count)
+    session = instagram_session_summary(get_instagram_account(user_id))
+    if status != 200:
+        # Signed in, but the listing failed (private account quirks, rate limit).
+        # The session is kept; the UI offers a retry of the connect step alone.
+        return {"status": "ok", "session": session, "connect_error": payload.get("error"),
+                **{k: v for k, v in _my_payload(user_id).items()}}, 200
+    return {"status": "ok", "session": session, **payload}, 200
+
+
+def _login_failure(user_id, exc, username, password):
+    if isinstance(exc, instagram_auth.TwoFactorRequired):
+        save_instagram_account(user_id, username=username, status="two_factor",
+                               password_enc=instagram_auth.encrypt(password) if password else None,
+                               pending_enc=instagram_auth.encrypt(exc.pending), error=None)
+        return {"status": "two_factor", "methods": exc.methods,
+                "phone": (exc.pending or {}).get("obfuscated_phone"),
+                "message": "Instagram sent a verification code. Enter it to finish."}, 202
+    if isinstance(exc, instagram_auth.CheckpointRequired):
+        save_instagram_account(user_id, username=username, status="checkpoint", error=str(exc),
+                               password_enc=instagram_auth.encrypt(password) if password else None)
+        return {"status": "checkpoint", "message": str(exc)}, 409
+    return {"status": "error", "error": str(exc)}, 400
+
+
+@app.route("/api/me/login", methods=["POST"])
+@require_login
+def my_login():
+    body = request.get_json(force=True, silent=True) or {}
+    username = (body.get("username") or "").strip().lstrip("@").lower()
+    password = body.get("password") or ""
+    if not username or not password:
+        return jsonify({"status": "error", "error": "Enter your Instagram username and password."}), 400
+    try:
+        result = instagram_auth.login(username, password)
+    except (instagram_auth.TwoFactorRequired, instagram_auth.CheckpointRequired, instagram_auth.LoginError) as exc:
+        payload, status = _login_failure(g.user_id, exc, username, password)
+        return jsonify(payload), status
+    payload, status = _finish_instagram_login(g.user_id, result, password, _import_count(body))
+    return jsonify(payload), status
+
+
+@app.route("/api/me/login/verify", methods=["POST"])
+@require_login
+def my_login_verify():
+    body = request.get_json(force=True, silent=True) or {}
+    row = get_instagram_account(g.user_id)
+    if not row or row.get("status") != "two_factor" or not row.get("pending_enc"):
+        return jsonify({"status": "error", "error": "No sign-in is waiting for a code. Start again."}), 400
+    pending = instagram_auth.decrypt(row["pending_enc"], as_json=True)
+    if not pending:
+        return jsonify({"status": "error", "error": "The pending sign-in expired. Start again."}), 400
+    try:
+        result = instagram_auth.two_factor(pending, body.get("code") or "")
+    except (instagram_auth.CheckpointRequired, instagram_auth.LoginError) as exc:
+        payload, status = _login_failure(g.user_id, exc, row["username"], None)
+        if payload.get("status") == "error":
+            return jsonify(payload), status   # keep the pending login so they can retry the code
+        return jsonify(payload), status
+    password = instagram_auth.decrypt(row.get("password_enc"))
+    payload, status = _finish_instagram_login(g.user_id, result, password, _import_count(body))
+    return jsonify(payload), status
+
+
+@app.route("/api/me/login/sms", methods=["POST"])
+@require_login
+def my_login_sms():
+    """Ask Instagram to text the 2FA code (it doesn't on its own when an
+    authenticator app is enabled)."""
+    row = get_instagram_account(g.user_id)
+    if not row or row.get("status") != "two_factor" or not row.get("pending_enc"):
+        return jsonify({"status": "error", "error": "No sign-in is waiting for a code. Start again."}), 400
+    pending = instagram_auth.decrypt(row["pending_enc"], as_json=True)
+    if not pending:
+        return jsonify({"status": "error", "error": "The pending sign-in expired. Start again."}), 400
+    try:
+        pending = instagram_auth.request_sms(pending)
+    except instagram_auth.LoginError as exc:
+        return jsonify({"status": "error", "error": str(exc)}), 400
+    save_instagram_account(g.user_id, pending_enc=instagram_auth.encrypt(pending))
+    return jsonify({"status": "two_factor", "methods": pending.get("methods"), "phone": pending.get("obfuscated_phone"),
+                    "sms_sent": True, "message": f"Code texted to {pending.get('obfuscated_phone') or 'your phone'}."})
+
+
+@app.route("/api/me/session", methods=["GET"])
+@require_login
+def my_session():
+    row = ensure_user_session(g.user_id, force=bool(request.args.get("check")))
+    return jsonify(instagram_session_summary(row))
+
+
+@app.route("/api/me/session", methods=["DELETE"])
+@require_login
+def my_session_delete():
+    """Forget the Instagram sign-in: password, cookies, everything. The
+    connected account study and the imported reels stay (DELETE /api/me and the
+    project itself handle those)."""
+    with db_cursor() as cur:
+        cur.execute("DELETE FROM instagram_accounts WHERE user_id = %s", (g.user_id,))
+    forget_user_session(g.user_id)
+    return jsonify({"ok": True, "signed_in": False})
+
+
+# ---------- The product shell ----------
+
+def _default_project(user_id):
+    """The project the chat opens in: the connected account's own project, else
+    the most recent one, else a fresh workspace."""
+    profile = get_creator_profile_row(user_id)
+    if profile and profile.get("project_id"):
+        project = get_project(profile["project_id"], user_id)
+        if project:
+            return project
+    projects = list_projects(user_id)
+    if projects:
+        return dict(projects[0])
+    row = create_project(user_id, "My workspace", emoji="✨",
+                         description="Reels you save and scripts you write, before you connect your Instagram.")
+    return dict(row) if row else None
+
+
+@app.route("/api/bootstrap")
+@require_login
+def bootstrap():
+    """Everything the shell needs on load, in one round trip: who you are, the
+    Instagram sign-in state, the connected account + import progress, the
+    project the chat opens in, its threads, and whether the platform is paying."""
+    user_id, user_email = g.user_id, g.user_email
+    # Each of these is one or two round trips to Neon (~250 ms apiece from
+    # India); they don't depend on each other, so they run side by side.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        f_session = pool.submit(ensure_user_session, user_id)
+        f_project = pool.submit(_default_project, user_id)
+        f_settings = pool.submit(lambda: with_platform_fallback(load_settings(user_id)))
+        f_me = pool.submit(_my_payload, user_id)
+        f_projects = pool.submit(list_projects, user_id)
+        f_turns = pool.submit(agent_turns_today, user_id) if AGENT_DAILY_TURNS else None
+        project = f_project.result()
+        f_threads = pool.submit(agent_runtime.list_threads, user_id, project["id"]) if project else None
+        session_row, settings, me, projects = f_session.result(), f_settings.result(), f_me.result(), f_projects.result()
+        threads = f_threads.result() if f_threads else []
+        turns_used = f_turns.result() if f_turns else None
+    return jsonify({
+        "user": {"id": user_id, "email": user_email},
+        "session": instagram_session_summary(session_row),
+        "me": me,
+        "project": project,
+        "projects": [dict(p) for p in projects],
+        "threads": threads,
+        "platform": {"has_ai": bool(settings.get("api_key")), "model": settings.get("model"),
+                     "daily_turns": AGENT_DAILY_TURNS or None, "turns_used": turns_used},
+        "starters": agent_prompts.STARTER_PROMPTS,
+    })
+
+
+@app.route("/api/reels/<rid>")
+@require_login
+@require_project
+def reel_card_json(rid):
+    """One reel as the agent's full card (what the artifact panel renders)."""
+    card = agent_tools.get_reel(g.user_id, g.project_id, reel_id=rid, include_transcript=True)
+    if not card or card.get("error"):
+        return jsonify({"error": (card or {}).get("error") or "Reel not found."}), 404
+    return jsonify(card)
+
+
+@app.route("/api/library")
+@require_login
+@require_project
+def library():
+    """Compact cards for every reel in the project, newest first, plus anything
+    still in the pipeline - the Library artifact. Far lighter than /api/jobs."""
+    with store_cache_lock:
+        merged = dict(store_cache)
+    with jobs_lock:
+        merged.update(jobs)
+        snapshot = [j for j in merged.values()
+                    if j.get("user_id") == g.user_id and j.get("project_id") == g.project_id and not j.get("scratch")]
+    autoqueue_pending_ai(snapshot, g.user_id)
+    done = [j for j in snapshot if j.get("status") == "done"]
+    ranked = _rank_rows(done, g.project_id)
+    by_id = {r["job"]["id"]: r for r in ranked}
+    cards = []
+    for j in sorted(done, key=lambda j: j.get("created_at") or "", reverse=True):
+        r = by_id.get(j["id"])
+        if not r:
+            continue
+        card = agent_tools._compact_card(r)
+        card["thumb"] = f"/media/{j['thumb_file']}" if j.get("thumb_file") else None
+        card["created_at"] = j.get("created_at")
+        card["ai_pending"] = j.get("ai_pending")
+        cards.append(card)
+    pending = [{"id": j["id"], "url": j.get("url"), "status": j.get("status"), "error": j.get("error"),
+                "creator": (j.get("meta") or {}).get("uploader_id") or (j.get("meta") or {}).get("uploader")}
+               for j in snapshot if j.get("status") != "done"]
+    return jsonify({"reels": cards, "pending": pending, "count": len(cards)})
 
 
 @app.route("/api/me/import", methods=["POST"])

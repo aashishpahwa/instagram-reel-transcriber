@@ -12,6 +12,37 @@ Paste one or many Instagram Reel links, and for each one get:
 
 If you're looking for a **free Instagram Reel transcriber**, a **Reels-to-text converter**, or a way to **bulk transcribe Instagram videos** for content research, repurposing, subtitles, or accessibility — this is built for exactly that.
 
+## Reel Studio: the chat-first product UI
+
+Everything above is still here, but the way a creator uses it is now one chat. **Reel Studio**
+(`web/`, Vite + React, served by Flask at `/`) replaces the six-page UI with a Claude-style
+workspace: a conversation in the middle, a side panel that opens reel cards, lever tables,
+comparisons, formulas and your account study as the agent produces them, and a slim rail with
+your conversations, your Library and your saved scripts. The classic UI stays at `/legacy`.
+
+- **Connect your Instagram with your own login.** Onboarding asks for your Instagram username
+  and password, signs in the way instagram.com does (2FA codes and "approve this login in the
+  app" checkpoints are handled), stores the session encrypted per user, and in the same step
+  lists your reels, imports the newest ones and queues the account study. Every download, view
+  count and listing for that user then runs on their own session - no shared cookies needed.
+  Credentials and cookies are Fernet-encrypted at rest (`CREDENTIALS_KEY`, or an auto-generated
+  `data/credentials.key`); "Remove Instagram sign-in" wipes both.
+- **Platform-paid inference.** With `PLATFORM_API_KEY` set nobody configures a key. Accounts
+  without their own key get `AGENT_DAILY_TURNS` agent messages a day (default 300).
+- **Fast.** The agent streams its answer token by token (OpenAI Responses API), runs a
+  round's tool calls in parallel, ships each tool result to the browser so the panel can render
+  it, and the shell loads in one `/api/bootstrap` call whose queries run side by side on a
+  connection pool that keeps its connections.
+- **Paste a reel link** into the composer and it becomes an attachment with an *Analyse* /
+  *Save to library* toggle; the agent analyses it as a scratch reel or ingests it. Scripts the
+  agent writes render as a card with Copy and Save.
+
+Run it: `cd web && npm install && npm run build`, then start the app as before (`start.bat`
+builds it for you when Node is installed; the Docker image builds it in a stage). For frontend
+development, `npm run dev` in `web/` serves it on :5173 and proxies `/api` to :5151.
+Local development without a Neon Auth session: set `DEV_USER_ID=<app_users.id>` in `.env`
+and unauthenticated loopback requests run as that user (never on a server).
+
 ## Why this instead of a paid transcription API?
 
 | | Instagram Reel Transcriber | Typical paid transcription APIs |
