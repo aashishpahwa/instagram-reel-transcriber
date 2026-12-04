@@ -8,16 +8,25 @@ can be reopened, replayed and audited ("which reels did it actually look at").
 
 `run_turn` is a generator of events so the HTTP layer can stream them as SSE:
     {"type": "status", "text": "..."}                       progress line
+    {"type": "delta", "text": "..."}                        a slice of model text as it is written
+                                                            (the UI appends; a later tool_call means the
+                                                            text so far was the model thinking aloud, and
+                                                            the final `message` is authoritative)
     {"type": "tool_call", "id", "name", "args"}             a tool is about to run
-    {"type": "tool_result", "id", "name", "summary", "ms"}  it ran
+    {"type": "tool_result", "id", "name", "summary", "ms",
+                            "result"?}                      it ran; `result` is the parsed object when it
+                                                            is small enough for the UI to render an artifact
     {"type": "message", "text", "message_id"}              the final answer
     {"type": "usage", "tokens_in", "tokens_out", "rounds"}
     {"type": "error", "text"}
 """
 
 import json
+import os
+import re as _re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import psycopg2.extras
@@ -27,8 +36,11 @@ from agent import prompts, schemas, tools
 
 MAX_ROUNDS = 8            # model <-> tools round trips per turn
 TOOL_RESULT_CHARS = 7000  # per tool result, before it goes back to the model
+UI_RESULT_CHARS = 120000  # per tool result, before it goes to the browser as an artifact
 HISTORY_MESSAGES = 40     # most recent rows replayed into the context
 ANTHROPIC_MAX_TOKENS = 6000
+PARALLEL_TOOLS = 4        # tool calls from one model round run concurrently (DB pool is per-thread safe)
+REASONING_EFFORT = os.environ.get("AGENT_REASONING_EFFORT", "medium")
 
 _app = None
 
@@ -136,6 +148,20 @@ def build_system_prompt(user_id, project_id, project, context=None):
     instructions = ((project or {}).get("instructions") or "").strip()
     if instructions:
         parts.append("\n\nPROJECT INSTRUCTIONS (from the user):\n" + instructions[:4000])
+    # The creator's own account study + style profile, when they connected one.
+    # User-level, so it travels into every project's chats.
+    try:
+        a = _a()
+        profile = a.get_creator_profile_row(user_id)
+        if profile and (profile.get("report") or profile.get("style")):
+            me = {"username": profile.get("username"), "studied_at": profile.get("studied_at"),
+                  "style": profile.get("style"), "report": profile.get("report")}
+            parts.append("\n\nTHE CREATOR'S OWN ACCOUNT (@" + str(profile.get("username")) + ") - the last study of what works "
+                         "on their account and the style profile their drafts should sound like. Treat this as the voice "
+                         "and the baseline whenever they say 'me', 'my account', 'my reels', 'in my style':\n" +
+                         json.dumps(me, ensure_ascii=False, default=str)[:9000])
+    except Exception as exc:
+        print(f"[agent] creator profile skipped: {exc}", file=sys.stderr)
     reel_id = (context or {}).get("reel_id") if isinstance(context, dict) else None
     if reel_id:
         try:
@@ -148,6 +174,12 @@ def build_system_prompt(user_id, project_id, project, context=None):
                              "question needs more than this summary:\n" + json.dumps(brief, ensure_ascii=False, default=str))
         except Exception as exc:
             print(f"[agent] context reel failed: {exc}", file=sys.stderr)
+    urls = (context or {}).get("urls") if isinstance(context, dict) else None
+    if urls:
+        keep = bool((context or {}).get("save_to_library"))
+        parts.append("\n\nATTACHED LINKS: the user attached these reel URLs to this message: " + ", ".join(str(u) for u in urls[:5]) +
+                     (". They asked for them to be SAVED to the library: call ingest_reel on each, then answer from get_reel once ready."
+                      if keep else ". Analyse them with analyze_url (scratch - nothing is saved) unless they say to save them."))
     idea_id = (context or {}).get("idea_id") if isinstance(context, dict) else None
     if idea_id:
         try:
@@ -161,8 +193,6 @@ def build_system_prompt(user_id, project_id, project, context=None):
                 row = cur.fetchone()
             if row:
                 idea = dict(row)
-                # The browser includes the live textarea because its latest
-                # keystrokes may still be inside the autosave debounce window.
                 live_draft = (context or {}).get("draft")
                 if isinstance(live_draft, str):
                     idea["notes"] = live_draft[:12000]
@@ -297,8 +327,6 @@ def _history_to_responses(rows):
     return out
 
 
-import re as _re
-
 # OpenAI's hosted web search marks citations in the text with private-use
 # characters: U+E200 "cite" U+E202 turn0search3 U+E202 ... U+E201. They render
 # as boxes; the url_citation annotations carry the same information, which we
@@ -316,9 +344,9 @@ def _strip_citation_tokens(text):
     return _re.sub(r"[ \t]{2,}", " ", text)
 
 
-def _call_openai_responses(settings, system, input_items, allow_tools=True, previous_response_id=None, new_items=None):
+def _responses_body(settings, system, input_items, allow_tools, previous_response_id, new_items):
     body = {"model": settings["model"], "instructions": system,
-            "reasoning": {"effort": settings.get("agent_reasoning_effort") or "medium"},
+            "reasoning": {"effort": settings.get("agent_reasoning_effort") or REASONING_EFFORT},
             "store": True}
     if previous_response_id:
         # Continue the server-side chain: reasoning state carries over, and we
@@ -337,11 +365,11 @@ def _call_openai_responses(settings, system, input_items, allow_tools=True, prev
         body["tool_choice"] = "auto"
     else:
         body["tool_choice"] = "none"
-    resp = requests.post(f"{settings['base_url'].rstrip('/')}/responses",
-                         headers={"Authorization": f"Bearer {settings['api_key']}", "Content-Type": "application/json"},
-                         json=body, timeout=300)
-    resp.raise_for_status()
-    data = resp.json()
+    return body
+
+
+def _parse_response_object(data):
+    """One finished Responses API object -> our reply dict."""
     text, calls, hosted, citations = [], [], [], []
     for item in data.get("output") or []:
         if item.get("type") == "message":
@@ -369,18 +397,63 @@ def _call_openai_responses(settings, system, input_items, allow_tools=True, prev
             seen.add(c["url"])
             sources.append(c)
     if sources and "http" not in answer:
-        answer = answer.rstrip() + "\n\nSources:\n" + "\n".join(f"- {s['title']} — {s['url']}" for s in sources[:8])
+        answer = answer.rstrip() + "\n\nSources:\n" + "\n".join(f"- [{s['title']}]({s['url']})" for s in sources[:8])
     usage = data.get("usage") or {}
     return {"text": answer, "tool_calls": calls, "hosted": hosted, "response_id": data.get("id"),
             "tokens_in": usage.get("input_tokens"), "tokens_out": usage.get("output_tokens")}
 
 
-def _call(settings, system, messages, allow_tools=True, **kw):
+def _stream_openai_responses(settings, system, input_items, allow_tools=True, previous_response_id=None, new_items=None):
+    """Generator: ("delta", text) as the model writes, then ("done", reply).
+    Streams the Responses API; the final `response.completed` event carries the
+    whole response object, which is parsed exactly like the non-streamed call.
+    """
+    body = _responses_body(settings, system, input_items, allow_tools, previous_response_id, new_items)
+    body["stream"] = True
+    resp = requests.post(f"{settings['base_url'].rstrip('/')}/responses",
+                         headers={"Authorization": f"Bearer {settings['api_key']}", "Content-Type": "application/json",
+                                  "Accept": "text/event-stream"},
+                         json=body, timeout=300, stream=True)
+    resp.raise_for_status()
+    final = None
+    for raw in resp.iter_lines(decode_unicode=True):
+        if not raw or not raw.startswith("data:"):
+            continue
+        payload = raw[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            event = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        kind = event.get("type")
+        if kind == "response.output_text.delta":
+            piece = _strip_citation_tokens(event.get("delta") or "")
+            if piece:
+                yield ("delta", piece)
+        elif kind == "response.completed":
+            final = event.get("response") or {}
+        elif kind in ("response.failed", "response.incomplete"):
+            final = event.get("response") or {}
+            err = (final.get("error") or {}).get("message") or (final.get("incomplete_details") or {}).get("reason")
+            if kind == "response.failed":
+                raise RuntimeError(err or "the model call failed")
+        elif kind == "error":
+            raise RuntimeError((event.get("error") or {}).get("message") or event.get("message") or "stream error")
+    if final is None:
+        raise RuntimeError("the model stream ended without a result")
+    yield ("done", _parse_response_object(final))
+
+
+def _call_events(settings, system, messages, allow_tools=True, **kw):
+    """Generator over ("delta", text) / ("done", reply) for whichever provider is configured."""
     if settings.get("provider") == "anthropic":
-        return _call_anthropic(settings, system, messages, allow_tools)
+        yield ("done", _call_anthropic(settings, system, messages, allow_tools))
+        return
     if _uses_responses_api(settings):
-        return _call_openai_responses(settings, system, messages, allow_tools, **kw)
-    return _call_openai(settings, system, messages, allow_tools)
+        yield from _stream_openai_responses(settings, system, messages, allow_tools, **kw)
+        return
+    yield ("done", _call_openai(settings, system, messages, allow_tools))
 
 
 # ---------------------------------------------------------------- the turn ----
@@ -397,6 +470,8 @@ def _summarise(name, result):
             return f"{len(result.get('levers') or [])} levers"
         if name == "get_reel":
             return f"{result.get('creator') or result.get('id')}: {result.get('views')} views, {result.get('reach_multiple')}x"
+        if name == "analyze_url":
+            return ("analysed" if result.get("ready", True) else "still processing")
         if name == "similar_reels":
             return f"{len(result.get('similar') or [])} similar reels"
         if name == "contrast_pairs":
@@ -405,6 +480,10 @@ def _summarise(name, result):
             return f"{len(result.get('lever_matches') or [])} levers matched"
         if name == "get_project_overview":
             return f"{(result.get('counts') or {}).get('carded')} carded reels"
+        if name == "get_formulas":
+            return f"{len(result.get('formulas') or [])} formulas"
+        if name == "save_draft":
+            return f"saved draft #{result.get('id')}" if result.get("id") else "saved"
     return "done"
 
 
@@ -422,6 +501,25 @@ def _idea_request_needs_tools(text):
     evidence, research, reel comparisons or project data.
     """
     return bool(_IDEA_TOOL_REQUEST_RE.search(text or ""))
+
+
+def _run_tool(user_id, project_id, call):
+    started = time.time()
+    try:
+        result = tools.call_tool(call["name"], user_id, project_id, call["args"])
+    except Exception as exc:
+        result = {"error": f"{type(exc).__name__}: {exc}"}
+    return result, int((time.time() - started) * 1000)
+
+
+def _ui_result(result):
+    """The parsed object for the browser's artifact panel, or None if it is too big."""
+    try:
+        if len(json.dumps(result, ensure_ascii=False, default=str)) <= UI_RESULT_CHARS:
+            return result
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def run_turn(user_id, project_id, thread_id, user_text, settings, project, max_rounds=MAX_ROUNDS, context=None):
@@ -458,14 +556,22 @@ def run_turn(user_id, project_id, thread_id, user_text, settings, project, max_r
     while True:
         rounds += 1
         allow_tools = rounds <= max_rounds and (not focused_idea or idea_wants_tools)
+        reply = None
         try:
-            reply = _call(settings, system, messages, allow_tools=allow_tools, **chain)
+            for kind, payload in _call_events(settings, system, messages, allow_tools=allow_tools, **chain):
+                if kind == "delta":
+                    yield {"type": "delta", "text": payload}
+                else:
+                    reply = payload
         except requests.HTTPError as exc:
             detail = exc.response.text[:400] if exc.response is not None else str(exc)
             yield {"type": "error", "text": f"model call failed: {detail}"}
             return
         except Exception as exc:
             yield {"type": "error", "text": f"model call failed: {exc}"}
+            return
+        if reply is None:
+            yield {"type": "error", "text": "model call returned nothing"}
             return
         total_in += reply.get("tokens_in") or 0
         total_out += reply.get("tokens_out") or 0
@@ -486,20 +592,31 @@ def run_turn(user_id, project_id, thread_id, user_text, settings, project, max_r
                       tokens_in=reply.get("tokens_in"), tokens_out=reply.get("tokens_out"))
         if reply["text"].strip():
             yield {"type": "status", "text": reply["text"].strip()[:200]}
-        results = []
-        for call in reply["tool_calls"]:
+        calls = reply["tool_calls"]
+        for call in calls:
             yield {"type": "tool_call", "id": call["id"], "name": call["name"], "args": call["args"]}
-            started = time.time()
-            try:
-                result = tools.call_tool(call["name"], user_id, project_id, call["args"])
-            except Exception as exc:
-                result = {"error": f"{type(exc).__name__}: {exc}"}
+        outcomes = {}
+        if len(calls) > 1:
+            with ThreadPoolExecutor(max_workers=min(PARALLEL_TOOLS, len(calls))) as pool:
+                futures = {pool.submit(_run_tool, user_id, project_id, c): c for c in calls}
+                for fut, call in futures.items():
+                    outcomes[call["id"]] = fut.result()
+        else:
+            outcomes[calls[0]["id"]] = _run_tool(user_id, project_id, calls[0])
+        results = []
+        for call in calls:
+            result, ms = outcomes[call["id"]]
             text = json.dumps(result, ensure_ascii=False, default=str)
             if len(text) > tool_result_chars:
                 text = text[:tool_result_chars] + f'... [truncated, {len(text)} chars total - narrow the query]'
             results.append({"id": call["id"], "name": call["name"], "result": text})
-            yield {"type": "tool_result", "id": call["id"], "name": call["name"],
-                   "summary": _summarise(call["name"], result), "ms": int((time.time() - started) * 1000)}
+            event = {"type": "tool_result", "id": call["id"], "name": call["name"],
+                     "summary": _summarise(call["name"], result), "ms": ms}
+            ui = _ui_result(result)
+            if ui is not None:
+                event["result"] = ui
+                event["args"] = call["args"]
+            yield event
         _save_message(thread_id, "tool", tool_results=results)
 
         if responses_api and reply.get("response_id"):

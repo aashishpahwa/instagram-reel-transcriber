@@ -1,5 +1,15 @@
 # Cloud image: no GPU, no local Whisper. Transcription falls back to Groq's
 # hosted Whisper automatically (see transcribe_audio in app.py).
+
+# Stage 1: the product UI (web/, Vite + React) -> web/dist, served by Flask at /.
+FROM node:22-alpine AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
+# Stage 2: the Python app.
 FROM python:3.13-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -18,9 +28,11 @@ COPY requirements-server.txt ./
 RUN pip install -r requirements-server.txt
 
 COPY . .
+COPY --from=web /web/dist ./web/dist
 
-# Downloaded reels, thumbnails, storyboard frames and cookies.txt live here;
-# mount a volume so they survive redeploys.
+# Downloaded reels, thumbnails, storyboard frames, cookies.txt, per-user
+# Instagram session files and the credentials key live here; mount a volume so
+# they survive redeploys.
 VOLUME ["/app/data"]
 
 EXPOSE 5151

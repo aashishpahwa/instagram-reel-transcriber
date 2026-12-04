@@ -252,3 +252,23 @@ CREATE TABLE reel_rewrites (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX reel_rewrites_reel_idx ON reel_rewrites (project_id, reel_id, created_at DESC);
+
+-- Per-user Instagram sign-in: the creator's own username/password (encrypted,
+-- kept only to renew an expired session) and the web session cookies that
+-- yt-dlp and the private web API calls use for everything that user does.
+-- See migrations/009_instagram_accounts.sql for the status values.
+CREATE TABLE instagram_accounts (
+  user_id uuid PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+  username text NOT NULL,
+  ds_user_id text,
+  password_enc text,
+  cookies_enc text,
+  status text NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'two_factor', 'checkpoint', 'ok', 'expired', 'error')),
+  pending_enc text,
+  error text,
+  logged_in_at timestamptz,
+  checked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);

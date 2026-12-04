@@ -88,6 +88,8 @@ def _full_card(r, include_transcript=False):
         **_compact_card(r),
         "caption": job.get("caption"),
         "hashtags": job.get("hashtags"),
+        "video_file": job.get("video_file"),   # the UI plays /media/<video_file>
+        "thumb_file": job.get("thumb_file"),
         "posted_dow": m.get("posted_dow"), "posted_hour_utc": m.get("posted_hour_utc"),
         "metrics": {k: m.get(k) for k in a.CARD_PROMPT_METRIC_KEYS if m.get(k) is not None},
         "breakdown": job.get("analysis"),
